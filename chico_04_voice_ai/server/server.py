@@ -7,6 +7,7 @@ Protocol
   server -> ESP32 : text   {"state": "thinking" | "speaking" | "listening", ...}
                     binary PCM16 16 kHz mono (reply audio)
 Run:  py server.py        (MOCK=1 py server.py  -> test without any API key)
+Providers: Gemini (free tier, default when GEMINI_API_KEY is set) or OpenAI (OPENAI_API_KEY).
 """
 import asyncio
 import json
@@ -121,6 +122,58 @@ class OpenAIBackend:
                 out = resample_24k_to_16k(s[:usable])
                 if len(out):
                     yield out.astype("<i2").tobytes()
+
+
+class GeminiBackend:
+    """Google Gemini API (free tier). Interactions API via the google-genai SDK."""
+    STT = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite")
+    LLM = os.environ.get("GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
+    TTS = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+    VOICE = os.environ.get("GEMINI_VOICE", "Kore")
+
+    def __init__(self):
+        from google import genai
+        key = os.environ.get("GEMINI_API_KEY")
+        if not key:
+            sys.exit("GEMINI_API_KEY is missing. Put it in server/.env (see .env.example).")
+        self.client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+
+    async def stt(self, pcm: bytes) -> str:
+        import base64
+        r = await self.client.aio.interactions.create(
+            model=self.STT, store=False,
+            input=[
+                {"type": "text", "text": "Transcribe this speech exactly, in the language spoken "
+                 "(Arabic stays Arabic, Egyptian dialect is fine). Output only the transcript. "
+                 "If there is no clear speech, output nothing."},
+                {"type": "audio", "data": base64.b64encode(pcm_to_wav(pcm)).decode(), "mime_type": "audio/wav"},
+            ])
+        return (r.output_text or "").strip()
+
+    async def chat(self, history: list) -> str:
+        convo = "\n".join(("User: " if m["role"] == "user" else "Chico: ") + m["content"] for m in history)
+        r = await self.client.aio.interactions.create(
+            model=self.LLM, store=False, system_instruction=SYSTEM_PROMPT,
+            input=convo + "\nChico:")
+        return (r.output_text or "").strip()
+
+    async def tts(self, text: str):
+        import base64
+        r = await self.client.aio.interactions.create(
+            model=self.TTS, store=False,
+            input=[{"type": "user_input", "content": [{"type": "text", "text": text}]}],
+            response_format={"type": "audio", "mime_type": "audio/l16", "sample_rate": 16000},
+            generation_config={"speech_config": [{"voice": self.VOICE}]})
+        data = base64.b64decode(r.output_audio.data)
+        if data[:4] == b"RIFF":              # safety: a WAV came back instead of raw PCM
+            with wave.open(io.BytesIO(data)) as w:
+                rate = w.getframerate()
+                data = w.readframes(w.getnframes())
+            if rate == 24000:
+                s = np.frombuffer(data[: len(data) // 6 * 6], dtype="<i2")
+                data = resample_24k_to_16k(s).astype("<i2").tobytes()
+        for i in range(0, len(data), 8192):
+            yield data[i:i + 8192]
 
 
 class MockBackend:
@@ -240,10 +293,16 @@ async def handler(ws, backend):
 
 async def main():
     load_env()
-    backend = MockBackend() if os.environ.get("MOCK") == "1" else OpenAIBackend()
+    if os.environ.get("MOCK") == "1":
+        backend, name = MockBackend(), "MOCK"
+    elif os.environ.get("PROVIDER", "").lower() == "openai" or (
+            not os.environ.get("GEMINI_API_KEY") and os.environ.get("OPENAI_API_KEY")):
+        backend, name = OpenAIBackend(), "OpenAI"
+    else:
+        backend, name = GeminiBackend(), "Gemini"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     async with websockets.serve(lambda ws: handler(ws, backend), "0.0.0.0", PORT, max_size=2**20):
-        log.info("Chico server listening on ws://0.0.0.0:%d  (%s)", PORT, "MOCK" if os.environ.get("MOCK") == "1" else "OpenAI")
+        log.info("Chico server listening on ws://0.0.0.0:%d  (%s)", PORT, name)
         await asyncio.Future()
 
 
