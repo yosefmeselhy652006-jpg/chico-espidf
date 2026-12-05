@@ -1,0 +1,4 @@
+[wokwi]
+version = 1
+firmware = 'prebuilt/flasher_args.json'
+elf = 'prebuilt/chico_05_wokwi_full.elf'
