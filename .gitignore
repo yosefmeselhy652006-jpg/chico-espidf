@@ -3,3 +3,6 @@ __pycache__/
 .env
 reply.wav
 *.log
+build/
+sdkconfig
+sdkconfig.old
