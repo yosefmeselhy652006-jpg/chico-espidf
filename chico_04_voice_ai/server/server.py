@@ -1,22 +1,27 @@
 """
 Chico voice server.
-ESP32 --(WebSocket, PCM16 16kHz mono)--> VAD -> speech-to-text -> AI -> text-to-speech --> ESP32
+ESP32 / laptop --(WebSocket, PCM16 16kHz mono)--> VAD -> speech-to-text -> AI -> text-to-speech --> audio back
 
 Protocol
-  ESP32 -> server : binary frames, PCM16 little-endian, 16 kHz, mono (mic)
-  server -> ESP32 : text   {"state": "thinking" | "speaking" | "listening", ...}
-                    binary PCM16 16 kHz mono (reply audio)
-Run:  py server.py        (MOCK=1 py server.py  -> test without any API key)
-Providers: Gemini (free tier, default when GEMINI_API_KEY is set) or OpenAI (OPENAI_API_KEY).
+  client -> server : binary frames, PCM16 little-endian, 16 kHz, mono (mic)
+                     or text frame  {"type": "text", "text": "..."}   (typing instead of talking)
+  server -> client : text   {"state": "listening" | "thinking" | "speaking", "text": "..."}
+                     binary PCM16 16 kHz mono (reply audio)
+
+Run:  py server.py          (needs GEMINI_API_KEY in server/.env -- run setup.bat first)
+      set MOCK=1 && py server.py     (no key at all, for testing the audio path)
 """
 import asyncio
+import base64
+import io
 import json
+import logging
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
 import wave
-import io
-import logging
 from pathlib import Path
 
 import numpy as np
@@ -27,16 +32,18 @@ RATE = 16000
 FRAME_BYTES = 1024            # 512 samples = 32 ms (what the firmware sends)
 PORT = int(os.environ.get("PORT", "8765"))
 
-STT_MODEL = os.environ.get("STT_MODEL", "gpt-4o-mini-transcribe")
-LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
-TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.environ.get("TTS_VOICE", "nova")
+GEMINI_BASE = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com").rstrip("/")
 
 SYSTEM_PROMPT = os.environ.get("CHICO_PROMPT") or (
     "You are Chico (شيكو), a small friendly desk robot with expressive eyes. "
     "Reply in the same language the user speaks. If they speak Arabic, use warm, simple Egyptian Arabic. "
     "Keep answers short: one to three sentences, because they are spoken aloud. "
     "No lists, no markdown, no emojis."
+)
+
+STT_PROMPT = (
+    "Transcribe this speech exactly, in the language spoken (Arabic stays Arabic, Egyptian dialect is fine). "
+    "Output only the transcript. If there is no clear speech, output nothing."
 )
 
 # --- VAD settings (energy based, adapts to room noise) ---
@@ -74,42 +81,167 @@ def pcm_to_wav(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
-def resample_24k_to_16k(samples: np.ndarray) -> np.ndarray:
-    """samples length must be a multiple of 3. 3 in -> 2 out (linear)."""
-    n = len(samples)
-    if n == 0:
-        return samples
-    out_n = n * 2 // 3
-    pos = np.arange(out_n) * 1.5
-    return np.interp(pos, np.arange(n), samples.astype(np.float32)).astype(np.int16)
+def resample(samples: np.ndarray, src: int, dst: int) -> np.ndarray:
+    if src == dst or len(samples) == 0:
+        return samples.astype(np.int16)
+    out_n = int(round(len(samples) * dst / src))
+    pos = np.arange(out_n) * (src / dst)
+    return np.interp(pos, np.arange(len(samples)), samples.astype(np.float32)).astype(np.int16)
+
+
+def _http_post_json(url: str, api_key: str, payload: dict, timeout: float = 60.0) -> dict:
+    """Blocking POST. Raises RuntimeError with the API's own message on failure."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        msg = raw
+        try:
+            j = json.loads(raw)
+            msg = (j.get("error") or {}).get("message") or raw
+        except Exception:
+            pass
+        raise RuntimeError("HTTP %d: %s" % (e.code, msg[:400])) from None
+    except urllib.error.URLError as e:
+        raise RuntimeError("network: %s" % e.reason) from None
+
+
+def _text_of(interaction: dict) -> str:
+    out = []
+    for step in interaction.get("steps") or []:
+        if step.get("type") != "model_output":
+            continue
+        for c in step.get("content") or []:
+            if c.get("type") == "text" and c.get("text"):
+                out.append(c["text"])
+    return "".join(out)
+
+
+def _audio_of(interaction: dict):
+    """Return (pcm_bytes, sample_rate). Handles raw L16 and WAV replies."""
+    for step in interaction.get("steps") or []:
+        for c in step.get("content") or []:
+            if c.get("type") != "audio" or not c.get("data"):
+                continue
+            raw = base64.b64decode(c["data"])
+            rate = int(c.get("sample_rate") or 0)
+            if raw[:4] == b"RIFF":
+                with wave.open(io.BytesIO(raw)) as w:
+                    rate = w.getframerate()
+                    raw = w.readframes(w.getnframes())
+            return raw, rate or 24000
+    return b"", 0
 
 
 # ----------------------------- providers -----------------------------
+class GeminiBackend:
+    """Google Gemini over the plain REST Interactions API (no SDK needed)."""
+
+    def __init__(self):
+        self.key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not self.key:
+            sys.exit("GEMINI_API_KEY is missing. Run setup.bat in this folder first.")
+        self.url = GEMINI_BASE + "/v1beta/interactions"
+        self.stt_models = [m for m in [os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-transcribe"),
+                                       "gemini-3.5-flash-lite"] if m]
+        self.llm_model = os.environ.get("GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
+        self.tts_model = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+        self.voice = os.environ.get("GEMINI_VOICE", "Kore")
+
+    async def _create(self, payload: dict) -> dict:
+        last = None
+        for attempt in (0, 1):
+            try:
+                return await asyncio.to_thread(_http_post_json, self.url, self.key, payload)
+            except RuntimeError as e:
+                last = e
+                text = str(e)
+                transient = ("HTTP 429" in text) or ("HTTP 500" in text) or ("HTTP 503" in text)
+                if attempt == 0 and transient:
+                    log.warning("retrying after %s", text)
+                    await asyncio.sleep(1.5)
+                    continue
+                raise
+        raise last  # pragma: no cover
+
+    async def stt(self, pcm: bytes) -> str:
+        part = {"type": "audio", "data": base64.b64encode(pcm_to_wav(pcm)).decode(), "mime_type": "audio/wav"}
+        for i, model in enumerate(self.stt_models):
+            try:
+                r = await self._create({"model": model, "store": False,
+                                        "input": [{"type": "text", "text": STT_PROMPT}, part]})
+            except RuntimeError as e:
+                # a model that does not exist / is not allowed -> try the next one once
+                if i + 1 < len(self.stt_models):
+                    log.warning("stt model %s failed (%s), falling back", model, e)
+                    continue
+                raise
+            if i > 0:
+                self.stt_models = [model]
+            return _text_of(r).strip()
+        return ""
+
+    async def chat(self, history: list) -> str:
+        convo = "\n".join(("User: " if m["role"] == "user" else "Chico: ") + m["content"] for m in history)
+        r = await self._create({"model": self.llm_model, "store": False,
+                                "system_instruction": SYSTEM_PROMPT,
+                                "input": convo + "\nChico:"})
+        return _text_of(r).strip()
+
+    async def tts(self, text: str):
+        r = await self._create({
+            "model": self.tts_model,
+            "store": False,
+            "input": [{"type": "user_input", "content": [{"type": "text", "text": text}]}],
+            "response_format": {"type": "audio", "mime_type": "audio/l16", "sample_rate": RATE},
+            "generation_config": {"speech_config": [{"voice": self.voice}]},
+        })
+        pcm, rate = _audio_of(r)
+        if not pcm:
+            raise RuntimeError("the TTS model returned no audio")
+        if rate != RATE:
+            pcm = resample(np.frombuffer(pcm, dtype="<i2"), rate, RATE).astype("<i2").tobytes()
+        for i in range(0, len(pcm), 8192):
+            yield pcm[i:i + 8192]
+
+
 class OpenAIBackend:
+    """Optional. Needs `pip install openai` and OPENAI_API_KEY."""
+
+    STT_MODEL = os.environ.get("STT_MODEL", "gpt-4o-mini-transcribe")
+    LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+    TTS_MODEL = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
+    TTS_VOICE = os.environ.get("TTS_VOICE", "nova")
+
     def __init__(self):
         from openai import AsyncOpenAI
         if not os.environ.get("OPENAI_API_KEY"):
-            sys.exit("OPENAI_API_KEY is missing. Put it in server/.env (see .env.example).")
+            sys.exit("OPENAI_API_KEY is missing. Put it in server/.env.")
         self.client = AsyncOpenAI()
 
     async def stt(self, pcm: bytes) -> str:
         r = await self.client.audio.transcriptions.create(
-            model=STT_MODEL, file=("speech.wav", pcm_to_wav(pcm), "audio/wav"))
+            model=self.STT_MODEL, file=("speech.wav", pcm_to_wav(pcm), "audio/wav"))
         return (r.text or "").strip()
 
     async def chat(self, history: list) -> str:
         r = await self.client.chat.completions.create(
-            model=LLM_MODEL,
+            model=self.LLM_MODEL,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}] + history,
             max_tokens=200)
         return (r.choices[0].message.content or "").strip()
 
     async def tts(self, text: str):
-        """async generator of PCM16 16 kHz chunks"""
         carry = np.zeros(0, dtype=np.int16)
         leftover = b""
         async with self.client.audio.speech.with_streaming_response.create(
-                model=TTS_MODEL, voice=TTS_VOICE, input=text, response_format="pcm") as resp:
+                model=self.TTS_MODEL, voice=self.TTS_VOICE, input=text, response_format="pcm") as resp:
             async for chunk in resp.iter_bytes(4800):
                 data = leftover + chunk
                 if len(data) % 2:
@@ -119,65 +251,14 @@ class OpenAIBackend:
                 s = np.concatenate([carry, np.frombuffer(data, dtype="<i2")])
                 usable = len(s) // 3 * 3
                 carry = s[usable:]
-                out = resample_24k_to_16k(s[:usable])
+                out = resample(s[:usable], 24000, RATE)
                 if len(out):
                     yield out.astype("<i2").tobytes()
 
 
-class GeminiBackend:
-    """Google Gemini API (free tier). Interactions API via the google-genai SDK."""
-    STT = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite")
-    LLM = os.environ.get("GEMINI_LLM_MODEL", "gemini-3.5-flash-lite")
-    TTS = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
-    VOICE = os.environ.get("GEMINI_VOICE", "Kore")
-
-    def __init__(self):
-        from google import genai
-        key = os.environ.get("GEMINI_API_KEY")
-        if not key:
-            sys.exit("GEMINI_API_KEY is missing. Put it in server/.env (see .env.example).")
-        self.client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
-
-    async def stt(self, pcm: bytes) -> str:
-        import base64
-        r = await self.client.aio.interactions.create(
-            model=self.STT, store=False,
-            input=[
-                {"type": "text", "text": "Transcribe this speech exactly, in the language spoken "
-                 "(Arabic stays Arabic, Egyptian dialect is fine). Output only the transcript. "
-                 "If there is no clear speech, output nothing."},
-                {"type": "audio", "data": base64.b64encode(pcm_to_wav(pcm)).decode(), "mime_type": "audio/wav"},
-            ])
-        return (r.output_text or "").strip()
-
-    async def chat(self, history: list) -> str:
-        convo = "\n".join(("User: " if m["role"] == "user" else "Chico: ") + m["content"] for m in history)
-        r = await self.client.aio.interactions.create(
-            model=self.LLM, store=False, system_instruction=SYSTEM_PROMPT,
-            input=convo + "\nChico:")
-        return (r.output_text or "").strip()
-
-    async def tts(self, text: str):
-        import base64
-        r = await self.client.aio.interactions.create(
-            model=self.TTS, store=False,
-            input=[{"type": "user_input", "content": [{"type": "text", "text": text}]}],
-            response_format={"type": "audio", "mime_type": "audio/l16", "sample_rate": 16000},
-            generation_config={"speech_config": [{"voice": self.VOICE}]})
-        data = base64.b64decode(r.output_audio.data)
-        if data[:4] == b"RIFF":              # safety: a WAV came back instead of raw PCM
-            with wave.open(io.BytesIO(data)) as w:
-                rate = w.getframerate()
-                data = w.readframes(w.getnframes())
-            if rate == 24000:
-                s = np.frombuffer(data[: len(data) // 6 * 6], dtype="<i2")
-                data = resample_24k_to_16k(s).astype("<i2").tobytes()
-        for i in range(0, len(data), 8192):
-            yield data[i:i + 8192]
-
-
 class MockBackend:
     """No API key needed: proves the whole audio path end to end."""
+
     async def stt(self, pcm):
         return "mock: heard %.1f seconds" % (len(pcm) / 2 / RATE)
 
@@ -241,20 +322,38 @@ class Session:
             if dur - END_SILENCE_S < MIN_SPEECH_S:
                 return
             self.busy = True
-            asyncio.create_task(self.respond(pcm))
+            asyncio.create_task(self.respond(pcm=pcm))
 
-    async def respond(self, pcm: bytes):
+    async def on_text(self, raw: str):
+        """Typing instead of talking: {"type": "text", "text": "..."}"""
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            return
+        text = (msg.get("text") or "").strip()
+        if not text or self.busy:
+            return
+        self.busy = True
+        asyncio.create_task(self.respond(text=text))
+
+    async def respond(self, pcm=None, text=None):
         try:
             await self.send_state("thinking")
             t0 = time.time()
-            text = await self.backend.stt(pcm)
-            log.info("you: %s  (stt %.1fs)", text, time.time() - t0)
+            if text is None:
+                text = await self.backend.stt(pcm)
+                log.info("you: %s  (stt %.1fs)", text, time.time() - t0)
+            else:
+                log.info("you (typed): %s", text)
             if not text:
                 return
             self.history.append({"role": "user", "content": text})
             self.history = self.history[-12:]
             reply = await self.backend.chat(self.history)
             log.info("chico: %s  (+%.1fs)", reply, time.time() - t0)
+            if not reply:
+                log.warning("empty reply from the model, nothing to say")
+                return
             self.history.append({"role": "assistant", "content": reply})
             await self.send_state("speaking", text=reply)
             first = True
@@ -268,6 +367,10 @@ class Session:
             return
         except Exception as e:  # keep the robot alive whatever the API does
             log.error("pipeline error: %s: %s", type(e).__name__, e)
+            try:
+                await self.send_state("listening", error=str(e)[:200])
+            except Exception:
+                pass
         finally:
             self.busy = False
             self.reset_vad()
@@ -285,6 +388,8 @@ async def handler(ws, backend):
         async for msg in ws:
             if isinstance(msg, (bytes, bytearray)):
                 await sess.on_audio(bytes(msg))
+            else:
+                await sess.on_text(msg)
     except websockets.ConnectionClosed:
         pass
     finally:
@@ -299,7 +404,9 @@ async def main():
             not os.environ.get("GEMINI_API_KEY") and os.environ.get("OPENAI_API_KEY")):
         backend, name = OpenAIBackend(), "OpenAI"
     else:
-        backend, name = GeminiBackend(), "Gemini"
+        backend, name = GeminiBackend(), "Gemini %s / %s" % (
+            os.environ.get("GEMINI_LLM_MODEL", "gemini-3.5-flash-lite"),
+            os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     async with websockets.serve(lambda ws: handler(ws, backend), "0.0.0.0", PORT, max_size=2**20):
         log.info("Chico server listening on ws://0.0.0.0:%d  (%s)", PORT, name)

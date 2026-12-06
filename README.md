@@ -10,6 +10,8 @@
 | `chico_01_oled_eyes` | الشاشة والعيون الستة | OLED: SDA=21, SCL=22, VCC=3V3, GND |
 | `chico_02_mic_test` | المايك INMP441 | SCK=18, WS=19, SD=23, VDD=3V3, GND, L/R=GND |
 | `chico_03_speaker_test` | السماعة والمكبر PAM8403 | GPIO25 -> مقاومة 10k -> 1k للأرضي -> مكثف 1uF -> PAM8403 L in، المكبر 5V، السماعة على L+ وL- (L- مش أرضي!) |
+| `chico_04_voice_ai` | المساعد الصوتي الكامل: مايك + AI + صوت + عيون | زي فوق + سيرفر على اللابتوب (شوف README جواه) |
+| `chico_05_wokwi_full` | سيميوليشن كامل على Wokwi من غير بورد: بوتنزير مكان المايك وبازر مكان السماعة | شوف `diagram.json` جواه، والـ OLED SDA=21 SCL=22 |
 
 ## طريقة التشغيل في VS Code
 
